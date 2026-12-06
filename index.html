@@ -2674,7 +2674,7 @@ function admDash() {
 
   h += '<div class="t-stats">' +
          '<div class="stat"><div class="num">' + best + '%</div><div class="lbl">أعلى نتيجة</div></div>' +
-         '<div class="stat"><div class="num">' + logins.length + '</div><div class="lbl">دخول مسجّل</div></div>' +
+         '<div class="stat"><div class="num">' + loginTotal() + '</div><div class="lbl">دخول مسجّل</div></div>' +
          '<div class="stat"><div class="num">' + getCustom().length + '</div><div class="lbl">سؤال مضاف يدويًا</div></div>' +
        '</div>';
 
@@ -3733,19 +3733,42 @@ const FIREBASE_CONFIG = {
   measurementId: "G-YYEWDB3V37"
 };
 
+/* ══════════════════════════════════════════════════════════════
+   🛡️ إعدادات الحِمل الكبير (آلاف الطلاب) — عدّلها لو احتجت
+   ══════════════════════════════════════════════════════════════ */
+const RESULTS_LIMIT   = 3000;  // أقصى عدد نتائج بتظهر في لوحة المطور
+const LOGINS_LIMIT    = 300;   // أقصى عدد دخول بيظهر في القائمة (العدّاد الإجمالي مش محدود)
+const LOGIN_SHARDS    = 10;    // عدّاد الدخول موزّع على 10 مستندات عشان ما يحصلش ازدحام
+const CACHE_MAX_HOURS = 12;    // لو الفيرباس وقع: الطالب يكمل بنسخة الأسئلة المخزّنة عنده لو أحدث من كدا
+const REFRESH_MIN     = 5;     // الطالب الفاتح الصفحة الرئيسية يجدّد الأسئلة كل كام دقيقة
+const K_PASSH = 'taqyeem.v5.passh';      // نسخة محلية من بصمة الباسورد
+const K_BANK  = 'taqyeem.v5.bankcache';  // نسخة محلية من بنك الأسئلة (احتياطي)
+const K_PEND  = 'taqyeem.v5.pending';    // نتائج/دخول لسه ما اتسجلتش في السحابة
+
 const CLOUD = {
-  online: false,   // الفيرباس شغال؟
-  booted: false,   // أول تحميل خلص؟
-  questions: [],   // الأسئلة من السحابة
-  results: [],     // نتائج الطلاب
-  logins: [],      // سجل الدخول
-  meta: null       // عنوان + وصف الاختبار
+  online: false,    // الأسئلة اتحمّلت فعلًا من السحابة
+  fromCache: false, // شغّالين بنسخة محلية احتياطية (السحابة مش متاحة)
+  loading: true,    // لسه بنحمّل أول مرة
+  booted: false,
+  qLoaded: false,
+  questions: [],
+  results: [],      // للمطور بس
+  logins: [],       // للمطور بس
+  loginCount: null, // إجمالي الدخول (من العدّاد)
+  meta: null,
+  feeds: false,
+  migrating: false,
+  fetchedAt: 0,
+  passState: 'unknown', // unknown | none | set
+  passHash: null
 };
 
 let _fsdb = null;
+let _sdkResolve = null;
+const _sdkPromise = new Promise(function (res) { _sdkResolve = res; });
 
-/* ── تحميل مكتبة الفيرباس تلقائيًا لو مش موجودة في الـ head ── */
-function cloudLoadSDK(done) {
+/* ── تحميل مكتبة الفيرباس ── */
+function cloudLoadSDK(done, fail) {
   if (window.firebase && firebase.firestore) { done(); return; }
 
   const s1 = document.createElement('script');
@@ -3754,165 +3777,307 @@ function cloudLoadSDK(done) {
     const s2 = document.createElement('script');
     s2.src = 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js';
     s2.onload = done;
-    s2.onerror = function () { console.warn('⚠️ فشل تحميل Firestore — وضع أوفلاين'); };
+    s2.onerror = function () { console.warn('⚠️ فشل تحميل Firestore'); fail(); };
     document.head.appendChild(s2);
   };
-  s1.onerror = function () { console.warn('⚠️ فشل تحميل Firebase — وضع أوفلاين'); };
+  s1.onerror = function () { console.warn('⚠️ فشل تحميل Firebase'); fail(); };
   document.head.appendChild(s1);
 }
 
-/* ── تشغيل الاتصال وفتح قنوات الاستماع الحية ── */
+/* ══════════════════════════════════════════════════════════════
+   ☁️ تصميم الحِمل: بنك الأسئلة كله في مستند واحد settings/bank
+   → الطالب بيقرأ قراءة واحدة بس (مش قراءة لكل سؤال)
+   ══════════════════════════════════════════════════════════════ */
+function bankItemToQ(r) {
+  if (!r || typeof r !== 'object') return null;
+  if (r.type === 'tf') {
+    return normalizeQ({ id: r.id, type: 'tf', q: r.q, correct: !!r.correct, explain: r.explain, image: r.image });
+  }
+  /* correct محفوظ 0-based، و normalizeQ بتتوقع 1-based → بنزوّد 1 (ده كان أصل مشكلة اختفاء الأسئلة) */
+  return normalizeQ({ id: r.id, type: 'single', q: r.q, options: r.options,
+                      correct: (+r.correct) + 1, explain: r.explain, image: r.image });
+}
+
+function qToBankItem(q) {
+  const o = { id: q.id, type: q.type, q: q.q };
+  if (q.explain) o.explain = q.explain;
+  if (q.image) o.image = q.image;
+  if (q.type === 'tf') o.correct = !!q.correct;
+  else { o.options = q.options.slice(); o.correct = q.correct; }
+  return o;
+}
+
+/* مستند سؤال من النظام القديم (collection questions) — للترحيل بس */
+function cloudDocToQ(id, d) {
+  if (!d) return null;
+  if (d.type !== 'tf' && d.v === 2 && typeof d.correct === 'number') {
+    return normalizeQ({ id: id, type: 'single', q: d.q, options: d.options,
+                        correct: d.correct + 1, explain: d.explain, image: d.image });
+  }
+  return normalizeQ(Object.assign({ id: id }, d));
+}
+
+function cloudApplyBank(d) {
+  const qs = (d && Array.isArray(d.qs)) ? d.qs : [];
+  CLOUD.questions = qs.map(bankItemToQ).filter(Boolean);
+  CLOUD.meta = (d && d.meta) ? d.meta : null;
+  CLOUD.qLoaded = true;
+  CLOUD.online = true;
+  CLOUD.fromCache = false;
+  CLOUD.loading = false;
+  CLOUD.booted = true;
+  CLOUD.fetchedAt = Date.now();
+  try { localStorage.setItem(K_BANK, JSON.stringify({ t: Date.now(), qs: qs, meta: CLOUD.meta })); } catch (e) {}
+  try { renderHome(); } catch (e) {}
+  cloudRefreshAdminQuestions();
+  refreshAdminCloud();
+}
+
+/* لو السحابة وقعت/اتأخرت: كمّل بنسخة الجهاز لو أحدث من CACHE_MAX_HOURS */
+function cloudBankFailed(e) {
+  cloudError(e);
+  if (CLOUD.qLoaded) return;
+  const c = readJSON(K_BANK, null);
+  if (c && Array.isArray(c.qs) && c.qs.length && (Date.now() - (c.t || 0)) < CACHE_MAX_HOURS * 3600000) {
+    CLOUD.questions = c.qs.map(bankItemToQ).filter(Boolean);
+    CLOUD.meta = c.meta || null;
+    CLOUD.fromCache = true;
+  }
+  CLOUD.loading = false;
+  CLOUD.booted = true;
+  try { renderHome(); } catch (x) {}
+}
+
+function cloudFetchBank(quiet) {
+  if (!_fsdb) return Promise.resolve(false);
+  return _fsdb.doc('settings/bank').get().then(function (snap) {
+    cloudApplyBank(snap.exists ? snap.data() : { qs: [] });
+    return true;
+  }).catch(function (e) {
+    if (quiet) cloudError(e); else cloudBankFailed(e);
+    return false;
+  });
+}
+
+/* ── تشغيل الاتصال ── */
 function cloudInit() {
+  /* لو السحابة اتأخرت أو المكتبة اتحجبت — الموقع يكمل بالنسخة الاحتياطية */
+  setTimeout(function () { if (CLOUD.loading) cloudBankFailed({ code: 'timeout' }); }, 8000);
+
   cloudLoadSDK(function () {
     try {
       firebase.initializeApp(FIREBASE_CONFIG);
       _fsdb = firebase.firestore();
-
-      /* 📡 الأسئلة */
-      _fsdb.collection('questions').onSnapshot(function (snap) {
-        CLOUD.questions = snap.docs.map(function (d) {
-          return normalizeQ(Object.assign({ id: d.id }, d.data()));
-        }).filter(Boolean);
-        cloudReady();
-        if (CLOUD.booted) { try { renderHome(); } catch (e) {} }
-      }, cloudError);
-
-      /* 📡 النتائج */
-      _fsdb.collection('results').orderBy('ts', 'desc').limit(500).onSnapshot(function (snap) {
-        CLOUD.results = snap.docs.map(function (d) {
-          const v = d.data();
-          return {
-            _id: d.id,
-            name: v.name || 'طالب',
-            date: v.date || '',
-            correct: v.correct || 0,
-            total: v.total || 0,
-            pct: v.pct || 0,
-            ts: v.ts || 0
-          };
-        });
-        cloudReady();
-        if (CLOUD.booted) refreshAdminCloud();
-      }, cloudError);
-
-      /* 📡 سجل الدخول */
-      _fsdb.collection('logins').orderBy('ts', 'desc').limit(300).onSnapshot(function (snap) {
-        CLOUD.logins = snap.docs.map(function (d) {
-          const v = d.data();
-          return { _id: d.id, name: v.name || '', time: v.time || '' };
-        });
-        cloudReady();
-        if (CLOUD.booted) refreshAdminCloud();
-      }, cloudError);
-
-      /* 📡 إعدادات الاختبار */
-      _fsdb.doc('settings/meta').onSnapshot(function (snap) {
-        CLOUD.meta = snap.exists ? snap.data() : null;
-        cloudReady();
-        if (CLOUD.booted) { try { renderHome(); } catch (e) {} }
-      }, cloudError);
-
-    } catch (e) {
-      console.warn('⚠️ مشكلة في تشغيل الفيرباس:', e);
-    }
-  });
+    } catch (e) { console.warn('⚠️ مشكلة في تشغيل الفيرباس:', e); }
+    _sdkResolve();
+    if (!_fsdb) { cloudBankFailed({ code: 'init-failed' }); return; }
+    cloudFetchBank(false);
+    cloudFlushPending();
+    cloudStartRefreshLoop();
+  }, function () { _sdkResolve(); cloudBankFailed({ code: 'sdk-blocked' }); });
 }
 
+/* الطالب: يجدّد الأسئلة من وقت لوقت وهو على الصفحة الرئيسية (مش وهو في اختبار) */
+function cloudStartRefreshLoop() {
+  const tick = function () {
+    if (!_fsdb || CLOUD.feeds || document.hidden) return;
+    if (EX && EX.qs && EX.qs.length && !EX.finished) return;
+    if (Date.now() - CLOUD.fetchedAt < REFRESH_MIN * 60000) return;
+    cloudFetchBank(true);
+  };
+  setInterval(tick, 60000);
+  document.addEventListener('visibilitychange', tick);
+}
+
+/* ── بث حي للمطور فقط: الأسئلة + النتائج + الدخول ── */
+function cloudStartAdminFeeds() {
+  if (CLOUD.feeds || !_fsdb) return;
+  CLOUD.feeds = true;
+
+  _fsdb.doc('settings/bank').onSnapshot(function (snap) {
+    if (snap.metadata && snap.metadata.hasPendingWrites) return; /* صدى كتابتي أنا — متحدّث محليًا أصلًا */
+    cloudApplyBank(snap.exists ? snap.data() : { qs: [] });
+  }, cloudError);
+
+  _fsdb.collection('results').orderBy('ts', 'desc').limit(RESULTS_LIMIT).onSnapshot(function (snap) {
+    CLOUD.results = snap.docs.map(function (d) {
+      const v = d.data();
+      return { _id: d.id, name: v.name || 'طالب', date: v.date || '', correct: v.correct || 0,
+               total: v.total || 0, pct: v.pct || 0, ts: v.ts || 0, exam: v.exam || '' };
+    }).reverse();
+    refreshAdminCloud();
+  }, cloudError);
+
+  _fsdb.collection('logins').orderBy('ts', 'desc').limit(LOGINS_LIMIT).onSnapshot(function (snap) {
+    CLOUD.logins = snap.docs.map(function (d) {
+      const v = d.data();
+      return { _id: d.id, name: v.name || '', time: v.time || '' };
+    }).reverse();
+    refreshAdminCloud();
+  }, cloudError);
+
+  cloudPollCounters();
+  setInterval(function () {
+    if (ADM.auth && !document.hidden && ADM.tab === 'dash') cloudPollCounters();
+  }, 20000);
+}
+
+var _lastErrToast = 0;
 function cloudError(e) {
-  console.warn('⚠️ Firestore:', e && e.message ? e.message : e);
+  const msg = e && (e.code || e.message) ? (e.code || e.message) : String(e);
+  console.warn('⚠️ Firestore:', msg);
+  if (ADM.auth && Date.now() - _lastErrToast > 8000) {
+    _lastErrToast = Date.now();
+    try { toast('⚠️ Firebase: ' + msg); } catch (x) {}
+  }
 }
 
-function cloudReady() {
-  if (CLOUD.online) return;
-  CLOUD.online = true;
-  CLOUD.booted = true;
-  console.log('☁️ الفيرباس متصل — الموقع شغال بالسحابة');
-  try { renderHome(); } catch (e) {}
-  if (ADM.auth) { try { renderAdmin(false); } catch (e) {} }
-}
-
+/* تحديث لوحة النتائج — مؤجّل عشان ما يتعملش رسم من جديد مع كل طالب بيخلّص */
+var _rdTimer = null;
 function refreshAdminCloud() {
   if (!ADM.auth) return;
+  clearTimeout(_rdTimer);
+  _rdTimer = setTimeout(function () {
+    try { if (ADM.tab === 'dash') renderAdmin(false); } catch (e) {}
+  }, 1200);
+}
+
+function cloudRefreshAdminQuestions() {
+  if (!ADM.auth || ADM.tab !== 'questions') return;
   try {
-    if (ADM.tab === 'dash' || ADM.tab === 'backup') renderAdmin(false);
+    const ae = document.activeElement;
+    const typing = ae && /^(INPUT|TEXTAREA)$/.test(ae.tagName);
+    if (typing) renderQList();
+    else { captureForm(); renderAdmin(false); }
   } catch (e) {}
 }
 
-/* ── حفظ/تحديث سؤال واحد ── */
-async function cloudSaveQuestion(q) {
-  if (!CLOUD.online) return false;
-  try {
-    const data = { type: q.type, q: q.q, explain: q.explain || '', updated: Date.now() };
-    if (q.type === 'tf') data.correct = !!q.correct;
-    else { data.options = q.options.slice(); data.correct = q.correct; }
-    await _fsdb.collection('questions').doc(q.id).set(data, { merge: true });
-    return true;
-  } catch (e) { cloudError(e); return false; }
+/* ══════════════════════════════════════════════════════════════
+   💾 كتابة الأسئلة والإعدادات (المطور)
+   ══════════════════════════════════════════════════════════════ */
+var _qQueue = Promise.resolve(true);
+
+function cloudSyncQuestions(arr) {
+  if (!CLOUD.online || CLOUD.migrating || !_fsdb) return Promise.resolve(false);
+
+  const items = arr.map(qToBankItem);
+  const bytes = new TextEncoder().encode(JSON.stringify(items)).length;
+  if (bytes > 900000) {
+    toast('⚠️ حجم الأسئلة كبير جدًا على مستند واحد — قسّم الاختبار');
+    return Promise.resolve(false);
+  }
+
+  CLOUD.questions = arr.slice(); /* تحديث فوري محليًا */
+
+  _qQueue = _qQueue.then(function () {
+    return _fsdb.doc('settings/bank').set({ v: 3, qs: items, updated: Date.now() }, { merge: true })
+      .then(function () { return true; })
+      .catch(function (e) { cloudError(e); return false; });
+  });
+  return _qQueue;
 }
 
-/* ── مزامنة كل بنك الأسئلة (جديد + معدّل + محذوف) ── */
-async function cloudSyncQuestions(arr) {
-  if (!CLOUD.online) return false;
-  try {
-    const currentIds = CLOUD.questions.map(function (q) { return q.id; });
-    const newIds = arr.map(function (q) { return q.id; });
-    const batch = _fsdb.batch();
-
-    currentIds.forEach(function (id) {
-      if (newIds.indexOf(id) < 0) batch.delete(_fsdb.collection('questions').doc(id));
-    });
-
-    arr.forEach(function (q) {
-      const data = { type: q.type, q: q.q, explain: q.explain || '' };
-      if (q.type === 'tf') data.correct = !!q.correct;
-      else { data.options = q.options.slice(); data.correct = q.correct; }
-      batch.set(_fsdb.collection('questions').doc(q.id), data, { merge: true });
-    });
-
-    await batch.commit();
-    return true;
-  } catch (e) { cloudError(e); return false; }
-}
-
-/* ── حفظ إعدادات الاختبار ── */
 async function cloudSaveMeta(meta) {
-  if (!CLOUD.online) return false;
+  if (!CLOUD.online || !_fsdb) return false;
   try {
-    await _fsdb.doc('settings/meta').set(meta, { merge: true });
+    CLOUD.meta = { title: meta.title || '', description: meta.description || '' };
+    await _fsdb.doc('settings/bank').set({ meta: CLOUD.meta, updated: Date.now() }, { merge: true });
     return true;
   } catch (e) { cloudError(e); return false; }
 }
 
-/* ── إضافة نتيجة طالب ── */
-async function cloudPushResult(entry) {
-  if (!CLOUD.online) return false;
+/* ترحيل لمرة واحدة: من النظام القديم (سؤال = مستند) للمستند الواحد */
+async function cloudMigrateLegacy() {
+  await Promise.race([_sdkPromise, new Promise(function (r) { setTimeout(r, 6000); })]);
+  if (!_fsdb) return;
   try {
-    entry.ts = Date.now();
-    await _fsdb.collection('results').add(entry);
-    return true;
-  } catch (e) { cloudError(e); return false; }
+    const b = await _fsdb.doc('settings/bank').get();
+    if (b.exists) return;
+
+    const snap = await _fsdb.collection('questions').get();
+    const qs = snap.docs.map(function (d) { return cloudDocToQ(d.id, d.data()); }).filter(Boolean);
+
+    let meta = null;
+    try {
+      const m = await _fsdb.doc('settings/meta').get();
+      if (m.exists) meta = { title: m.data().title || '', description: m.data().description || '' };
+    } catch (e) {}
+
+    const payload = { v: 3, qs: qs.map(qToBankItem), updated: Date.now() };
+    if (meta) payload.meta = meta;
+    await _fsdb.doc('settings/bank').set(payload);
+    toast('✅ اتنقل ' + qs.length + ' سؤال للنظام الجديد — راجع علامة ✓ في كل سؤال');
+  } catch (e) { cloudError(e); }
 }
 
-/* ── حذف نتيجة ── */
+/* ══════════════════════════════════════════════════════════════
+   📝 نتائج الطلاب والدخول — مع إعادة محاولة + طابور احتياطي
+   ══════════════════════════════════════════════════════════════ */
+function cloudTry(fn, n) {
+  return fn().then(function () { return true; }).catch(function (e) {
+    cloudError(e);
+    if (n <= 1) return false;
+    return new Promise(function (r) { setTimeout(r, 5000); }).then(function () { return cloudTry(fn, n - 1); });
+  });
+}
+
+function cloudPend(kind, data) {
+  const list = readJSON(K_PEND, []);
+  const arr = Array.isArray(list) ? list : [];
+  arr.push({ k: kind, d: data });
+  if (arr.length > 50) arr.splice(0, arr.length - 50);
+  writeJSON(K_PEND, arr);
+}
+
+function cloudWriteSafe(kind, data) {
+  if (!_fsdb) { cloudPend(kind, data); return Promise.resolve(false); }
+  const op = kind === 'counter'
+    ? function () { return _fsdb.doc('stats/' + data.shard).set({ n: firebase.firestore.FieldValue.increment(1) }, { merge: true }); }
+    : function () { return _fsdb.collection(kind).add(data); };
+  return cloudTry(op, 3).then(function (ok) {
+    if (!ok) cloudPend(kind, data);
+    return ok;
+  });
+}
+
+function cloudFlushPending() {
+  const list = readJSON(K_PEND, []);
+  if (!Array.isArray(list) || !list.length || !_fsdb) return;
+  writeJSON(K_PEND, []);
+  list.forEach(function (it) { if (it && it.k && it.d) cloudWriteSafe(it.k, it.d); });
+}
+
+function cloudPushResult(entry) {
+  entry.ts = entry.ts || Date.now();
+  try { entry.exam = quizMeta().title; } catch (e) {}
+  return cloudWriteSafe('results', entry);
+}
+
+function cloudPushLogin(name) {
+  cloudWriteSafe('counter', { shard: 'logins_' + Math.floor(Math.random() * LOGIN_SHARDS) });
+  return cloudWriteSafe('logins', { name: name, time: loginStamp(), ts: Date.now() });
+}
+
+/* إجمالي الدخول الحقيقي (بيتحدّث للمطور كل 20 ثانية = 10 قراءات بس) */
+function cloudPollCounters() {
+  if (!_fsdb || !ADM.auth) return Promise.resolve();
+  return _fsdb.collection('stats').get().then(function (snap) {
+    let sum = 0;
+    snap.docs.forEach(function (d) { if (/^logins_/.test(d.id)) sum += (+d.data().n) || 0; });
+    CLOUD.loginCount = sum;
+    refreshAdminCloud();
+  }).catch(cloudError);
+}
+
+function loginTotal() {
+  const n = getLogins().length;
+  return (CLOUD.feeds && CLOUD.loginCount !== null) ? Math.max(CLOUD.loginCount, n) : n;
+}
+
 async function cloudDeleteResult(id) {
-  if (!CLOUD.online) return false;
-  try {
-    await _fsdb.collection('results').doc(id).delete();
-    return true;
-  } catch (e) { cloudError(e); return false; }
-}
-
-/* ── تسجيل دخول ── */
-async function cloudPushLogin(name) {
-  if (!CLOUD.online) return false;
-  try {
-    await _fsdb.collection('logins').add({
-      name: name,
-      time: loginStamp(),
-      ts: Date.now()
-    });
-    return true;
-  } catch (e) { cloudError(e); return false; }
+  if (!_fsdb) return false;
+  try { await _fsdb.collection('results').doc(id).delete(); return true; }
+  catch (e) { cloudError(e); return false; }
 }
 
 function loginStamp() {
@@ -3921,16 +4086,137 @@ function loginStamp() {
          ' — ' + n.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
 }
 
-/* ── مسح collection كامل من السحابة ── */
 async function cloudClearCollection(name) {
-  if (!CLOUD.online) return false;
+  if (!_fsdb) return false;
   try {
     const snap = await _fsdb.collection(name).get();
-    const batch = _fsdb.batch();
-    snap.docs.forEach(function (d) { batch.delete(d.ref); });
-    await batch.commit();
+    const docs = snap.docs;
+    for (let i = 0; i < docs.length; i += 400) {
+      const batch = _fsdb.batch();
+      docs.slice(i, i + 400).forEach(function (d) { batch.delete(d.ref); });
+      await batch.commit();
+    }
     return true;
   } catch (e) { cloudError(e); return false; }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   🔐 باسورد اللوحة — بصمة SHA-256 في السحابة (بتتحمّل عند محاولة الدخول بس)
+   ══════════════════════════════════════════════════════════════ */
+function sha256(str) {
+  const K256 = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  const bytes = Array.prototype.slice.call(new TextEncoder().encode(str));
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const hi = Math.floor(bitLen / 4294967296), lo = bitLen >>> 0;
+  [hi, lo].forEach(function (w) { bytes.push((w >>> 24) & 255, (w >>> 16) & 255, (w >>> 8) & 255, w & 255); });
+
+  let H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const rotr = function (x, n) { return (x >>> n) | (x << (32 - n)); };
+
+  for (let off = 0; off < bytes.length; off += 64) {
+    const w = new Array(64);
+    for (let i = 0; i < 16; i++) {
+      w[i] = ((bytes[off+i*4] << 24) | (bytes[off+i*4+1] << 16) | (bytes[off+i*4+2] << 8) | bytes[off+i*4+3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >>> 3);
+      const s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K256[i] + w[i]) >>> 0;
+      const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H = [(H[0]+a)>>>0,(H[1]+b)>>>0,(H[2]+c)>>>0,(H[3]+d)>>>0,(H[4]+e)>>>0,(H[5]+f)>>>0,(H[6]+g)>>>0,(H[7]+h)>>>0];
+  }
+  return H.map(function (x) { return ('00000000' + x.toString(16)).slice(-8); }).join('');
+}
+
+function passHashOf(p) { return sha256('taqyeem-v5|' + String(p)); }
+
+function legacyPass() {
+  const p = readJSON(K.pass, '');
+  return (typeof p === 'string' && p.length) ? p : DEFAULT_PASS;
+}
+
+function getPass() { return legacyPass(); }
+
+function passOk(input) {
+  if (CLOUD.passState === 'set' && CLOUD.passHash) return passHashOf(input) === CLOUD.passHash;
+  if (CLOUD.passState === 'unknown') {
+    let cached = '';
+    try { cached = localStorage.getItem(K_PASSH) || ''; } catch (e) {}
+    if (cached) return passHashOf(input) === cached;
+  }
+  return input === legacyPass();
+}
+
+var _passPromise = null;
+function cloudLoadPass() {
+  if (CLOUD.passState !== 'unknown') return Promise.resolve();
+  if (_passPromise) return _passPromise;
+  _passPromise = Promise.race([_sdkPromise, new Promise(function (r) { setTimeout(r, 6000); })]).then(function () {
+    if (!_fsdb) return;
+    return Promise.race([
+      _fsdb.doc('settings/admin').get().then(function (snap) {
+        const v = snap.exists ? snap.data() : null;
+        if (v && v.h) {
+          CLOUD.passHash = String(v.h); CLOUD.passState = 'set';
+          try { localStorage.setItem(K_PASSH, CLOUD.passHash); } catch (e) {}
+        } else {
+          CLOUD.passHash = null; CLOUD.passState = 'none';
+          try { localStorage.removeItem(K_PASSH); } catch (e) {}
+        }
+      }),
+      new Promise(function (r) { setTimeout(r, 6000); })
+    ]);
+  }).catch(function (e) { cloudError(e); }).then(function () { _passPromise = null; });
+  return _passPromise;
+}
+
+async function cloudSavePassHash(hash) {
+  if (!_fsdb) return false;
+  try { await _fsdb.doc('settings/admin').set({ h: hash, t: Date.now() }); return true; }
+  catch (e) { cloudError(e); return false; }
+}
+
+function cloudAfterLogin(typed) {
+  CLOUD.migrating = true;
+  cloudMigrateLegacy().then(function () {
+    CLOUD.migrating = false;
+    cloudStartAdminFeeds();
+  });
+
+  if (CLOUD.passState === 'none' && _fsdb) {
+    const local = readJSON(K.pass, '');
+    if (typeof local === 'string' && local.length && local === typed) {
+      const h = passHashOf(typed);
+      cloudSavePassHash(h).then(function (ok) {
+        if (ok) {
+          CLOUD.passHash = h; CLOUD.passState = 'set';
+          try { localStorage.setItem(K_PASSH, h); localStorage.removeItem(K.pass); } catch (e) {}
+          toast('🔐 باسوردك اتحفظ في السحابة — دلوقتي شغال على كل الأجهزة');
+        }
+      });
+    }
+  }
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -3938,25 +4224,32 @@ async function cloudClearCollection(name) {
    (بنفس الأسماء بالظبط — كل الموقع هيتعامل مع السحابة تلقائيًا)
    ══════════════════════════════════════════════════════════════ */
 
-/* الأسئلة المضافة — من السحابة */
+/* الأسئلة المضافة */
 function getCustom() {
-  if (CLOUD.online) return CLOUD.questions.slice();
+  if (CLOUD.online || CLOUD.fromCache) return CLOUD.questions.slice();
+  if (CLOUD.loading) return [];   /* لسه بنحمّل — الطالب مايبدأش باختبار قديم */
   const arr = readJSON(K.custom, []);
   if (!Array.isArray(arr)) return [];
   return arr.map(normalizeQ).filter(Boolean);
 }
 
-/* حفظ الأسئلة — يكتب في السحابة + نسخة احتياطية محلية */
-async function saveCustom(arr) {
+/* حفظ الأسئلة */
+function saveCustom(arr) {
   writeJSON(K.custom, arr);
-  const done = await cloudSyncQuestions(arr);
-  if (!done && CLOUD.online) toast('⚠️ تعذر الحفظ في السحابة — اتخزن محليًا');
+  if (CLOUD.migrating) { toast('⏳ استنى ثواني — بننقل الأسئلة للنظام الجديد'); return Promise.resolve(false); }
+  return cloudSyncQuestions(arr).then(function (done) {
+    if (!done) {
+      if (CLOUD.fromCache) CLOUD.questions = arr.slice();
+      if (_fsdb) toast('⚠️ تعذر الحفظ في السحابة — اتخزن على الجهاز ده بس');
+    }
+    return done;
+  });
 }
 
-/* بيانات الاختبار — من السحابة */
+/* بيانات الاختبار */
 function quizMeta() {
   let m = null;
-  if (CLOUD.online && CLOUD.meta) m = CLOUD.meta;
+  if ((CLOUD.online || CLOUD.fromCache) && CLOUD.meta) m = CLOUD.meta;
   else m = readJSON(K.meta, null) || {};
   return {
     title: m.title || 'اختبار المعهد',
@@ -3964,39 +4257,38 @@ function quizMeta() {
   };
 }
 
-/* النتائج — من السحابة */
+/* النتائج (للمطور بعد دخوله) */
 function getHistory() {
-  if (CLOUD.online) return CLOUD.results.slice();
+  if (CLOUD.feeds) return CLOUD.results.slice();
   const h = readJSON(K.history, []);
   return Array.isArray(h) ? h : [];
 }
 
-/* إضافة نتيجة — سحابة + احتياطي محلي */
-async function pushHistory(entry) {
+/* إضافة نتيجة — محلي + سحابة */
+function pushHistory(entry) {
   const hist = readJSON(K.history, []);
-  if (Array.isArray(hist)) { hist.push(entry); writeJSON(K.history, hist); }
-  await cloudPushResult(entry);
+  if (Array.isArray(hist)) { hist.push(Object.assign({}, entry)); writeJSON(K.history, hist); }
+  return cloudPushResult(entry);
 }
 
-/* سجل الدخول — من السحابة */
+/* سجل الدخول */
 function getLogins() {
-  if (CLOUD.online) return CLOUD.logins.slice();
+  if (CLOUD.feeds) return CLOUD.logins.slice();
   const l = readJSON(K.logins, []);
   return Array.isArray(l) ? l : [];
 }
 
-/* تسجيل دخول — سحابة + احتياطي محلي */
-async function pushLogin(name) {
+function pushLogin(name) {
   const list = readJSON(K.logins, []);
   if (Array.isArray(list)) {
     list.push({ name: name, time: loginStamp() });
     if (list.length > 300) list.splice(0, list.length - 300);
     writeJSON(K.logins, list);
   }
-  await cloudPushLogin(name);
+  return cloudPushLogin(name);
 }
 
-/* حفظ بيانات الاختبار — سحابة */
+/* حفظ بيانات الاختبار */
 async function saveMeta() {
   const t = $('setTitle');
   const d = $('setDesc');
@@ -4007,16 +4299,16 @@ async function saveMeta() {
 
   const meta = { title: title, description: desc };
   writeJSON(K.meta, meta);
-  await cloudSaveMeta(meta);
+  const ok = await cloudSaveMeta(meta);
 
-  toast('💾 تم حفظ بيانات الاختبار');
+  toast(ok || !_fsdb ? '💾 تم حفظ بيانات الاختبار' : '⚠️ اتحفظ على الجهاز ده بس — السحابة مش متاحة');
   renderHome();
   renderAdmin(false);
 }
 
-/* حذف نتيجة — يقبل index أو id (سحابة أو محلي) */
+/* حذف نتيجة */
 async function delResult(idOrIdx) {
-  if (CLOUD.online) {
+  if (CLOUD.feeds) {
     let docId = idOrIdx;
     if (typeof idOrIdx === 'number') {
       const row = CLOUD.results[idOrIdx];
@@ -4036,11 +4328,11 @@ async function delResult(idOrIdx) {
   renderAdmin(false);
 }
 
-/* مسح كل النتائج — سحابة + محلي */
+/* مسح كل النتائج */
 function askClearHistory() {
   confirmBox(
     'مسح كل النتائج',
-    'هيتم مسح <b>كل سجل نتائج الطلاب</b> من السحابة ومن كل الأجهزة.<br>الخطوة دي مش بترجع.',
+    'هيتم مسح <b>كل سجل نتائج الطلاب</b> من السحابة ومن كل الأجهزة.<br>نزّل ملف Excel الأول لو عايز تحتفظ بيها — الخطوة دي مش بترجع.',
     async function () {
       writeJSON(K.history, []);
       await cloudClearCollection('results');
@@ -4051,7 +4343,27 @@ function askClearHistory() {
   );
 }
 
-/* استعادة نسخة احتياطية — ترجع للسحابة أيضًا */
+/* تصدير النتائج (Excel) — مع اسم الاختبار، وحماية من حقن الصيغ في الأسماء */
+function exportResultsCSV() {
+  const rows = getHistory();
+  if (!rows.length) { toast('مفيش نتائج للتصدير'); return; }
+
+  const cell = function (v, guard) {
+    let s = String(v == null ? '' : v);
+    if (guard && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  };
+
+  const lines = ['"الاسم","التاريخ","الصحيح","الإجمالي","النسبة %","الاختبار"'];
+  rows.forEach(function (h) {
+    lines.push([cell(h.name, true), cell(h.date), cell(h.correct), cell(h.total), cell(h.pct), cell(h.exam, true)].join(','));
+  });
+
+  download('taqyeem-results-' + todayStamp() + '.csv', '\uFEFF' + lines.join('\r\n'), 'text/csv;charset=utf-8;');
+  toast('📥 تم تصدير النتائج');
+}
+
+/* استعادة نسخة احتياطية */
 function importAllFile(files) {
   if (!files || !files.length) return;
   const file = files[0];
@@ -4091,11 +4403,11 @@ function importAllFile(files) {
   reader.readAsText(file, 'utf-8');
 }
 
-/* تصفير كامل — يمسح السحابة كمان */
+/* تصفير كامل */
 function askResetAll() {
   confirmBox(
     'تصفير كامل',
-    'هيتم مسح <b>كل البيانات</b> من السحابة ومن كل الأجهزة: الأسئلة، النتائج، الدخول، الإعدادات.<br><br>' +
+    'هيتم مسح <b>كل البيانات</b> من السحابة ومن كل الأجهزة: الأسئلة، النتائج، الدخول.<br><br>' +
     'الخطوة دي <b>مش بترجع</b>. خُد نسخة احتياطية الأول.',
     async function () {
       [K.custom, K.history, K.logins, K.progress, K.baseHidden, K.baseOff, K.meta, K.pass, K.lastName].forEach(function (key) {
@@ -4103,9 +4415,11 @@ function askResetAll() {
       });
 
       if (CLOUD.online) {
-        await cloudClearCollection('questions');
+        await cloudSyncQuestions([]);
         await cloudClearCollection('results');
         await cloudClearCollection('logins');
+        await cloudClearCollection('stats');
+        CLOUD.loginCount = 0;
       }
 
       EX.qs = []; EX.ans = []; EX.i = 0;
@@ -4122,14 +4436,58 @@ function askResetAll() {
   );
 }
 
+/* ══════════════════════════════════════════════════════════════
+   🔐 دخول المطور + تغيير الباسورد
+   ══════════════════════════════════════════════════════════════ */
+async function tryTeacherLogin() {
+  const inp = $('tPass');
+  const err = $('tErr');
+  if (!inp) return;
+
+  const typed = inp.value;
+  await cloudLoadPass();
+
+  if (passOk(typed)) {
+    ADM.auth = true;
+    ADM.tab = 'dash';
+    if (err) err.textContent = '';
+    toast('🔓 Hello, developer');
+    cloudAfterLogin(typed);
+    renderAdmin();
+  } else {
+    if (err) err.textContent = 'Warning: Stay away immediately⚠️';
+    inp.value = '';
+    inp.focus();
+    inp.style.borderColor = 'var(--bad)';
+    setTimeout(function () { inp.style.borderColor = ''; }, 900);
+  }
+}
+
+async function changePass() {
+  const o = $('pwOld'), n = $('pwNew'), n2 = $('pwNew2');
+  if (!o || !n || !n2) return;
+
+  if (!passOk(o.value)) { toast('❌ كلمة المرور الحالية غلط'); o.focus(); return; }
+  if (n.value.length < 4) { toast('كلمة المرور لازم 4 حروف/أرقام على الأقل'); n.focus(); return; }
+  if (n.value !== n2.value) { toast('❌ تأكيد كلمة المرور مش مطابق'); n2.focus(); return; }
+
+  const h = passHashOf(n.value);
+
+  if (_fsdb) {
+    const ok = await cloudSavePassHash(h);
+    if (!ok) { toast('⚠️ تعذر حفظ الباسورد في السحابة — محصلش تغيير'); return; }
+    CLOUD.passHash = h; CLOUD.passState = 'set';
+    try { localStorage.setItem(K_PASSH, h); localStorage.removeItem(K.pass); } catch (e) {}
+    toast('🔑 تم تغيير كلمة المرور على كل الأجهزة');
+  } else {
+    writeJSON(K.pass, n.value);
+    toast('🔑 اتغيّرت على الجهاز ده بس (مفيش اتصال بالسحابة)');
+  }
+  renderAdmin(false);
+}
+
 /* ── تشغيل الاتصال ── */
 cloudInit();
-
-
-
-
-
-
 
 
 
