@@ -8,6 +8,8 @@
 
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="preconnect" href="https://www.gstatic.com" crossorigin />
+<link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800;900&family=Outfit:wght@600;800;900&display=swap" rel="stylesheet" />
 
 <script>
@@ -1316,10 +1318,8 @@ html[data-theme="light"] .modal-box { background: #fff; }
               <span class="pill-soft">✦ اختبار رسمي</span>
             </div>
 
-            <h1 id="quizTitle">اختبار المعهد</h1>
-            <div class="sub" id="quizDesc">
-              اختبار تفاعلي بتقييم فوري — كل سؤال يُقفل بعد الإجابة، ولا تنتقل للتالي إلا بعد الحل.
-            </div>
+            <h1 id="quizTitle">جاري التحميل…</h1>
+            <div class="sub" id="quizDesc"></div>
 
             <div class="dev-tag">
               <span>✦</span>
@@ -3767,21 +3767,27 @@ let _fsdb = null;
 let _sdkResolve = null;
 const _sdkPromise = new Promise(function (res) { _sdkResolve = res; });
 
-/* ── تحميل مكتبة الفيرباس ── */
+/* ── تحميل مكتبة الفيرباس (الملفين بالتوازي بدل ورا بعض — أسرع) ── */
 function cloudLoadSDK(done, fail) {
   if (window.firebase && firebase.firestore) { done(); return; }
 
-  const s1 = document.createElement('script');
-  s1.src = 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js';
-  s1.onload = function () {
-    const s2 = document.createElement('script');
-    s2.src = 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js';
-    s2.onload = done;
-    s2.onerror = function () { console.warn('⚠️ فشل تحميل Firestore'); fail(); };
-    document.head.appendChild(s2);
-  };
-  s1.onerror = function () { console.warn('⚠️ فشل تحميل Firebase'); fail(); };
-  document.head.appendChild(s1);
+  /* بيحمّل الملفين في نفس الوقت (بدل واحد ورا التاني) ويشغّلهم بالترتيب الصح */
+  const urls = [
+    'https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js',
+    'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js'
+  ];
+  let left = urls.length, failed = false;
+  urls.forEach(function (u) {
+    const s = document.createElement('script');
+    s.src = u;
+    s.async = false;
+    s.onload = function () { left--; if (!left && !failed) done(); };
+    s.onerror = function () {
+      console.warn('⚠️ فشل تحميل Firebase');
+      if (!failed) { failed = true; fail(); }
+    };
+    document.head.appendChild(s);
+  });
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -4248,6 +4254,7 @@ function saveCustom(arr) {
 
 /* بيانات الاختبار */
 function quizMeta() {
+  if (CLOUD.loading && !ADM.auth) return { title: 'جاري التحميل…', description: '' };
   let m = null;
   if ((CLOUD.online || CLOUD.fromCache) && CLOUD.meta) m = CLOUD.meta;
   else m = readJSON(K.meta, null) || {};
@@ -4299,11 +4306,14 @@ async function saveMeta() {
 
   const meta = { title: title, description: desc };
   writeJSON(K.meta, meta);
-  const ok = await cloudSaveMeta(meta);
+  if (CLOUD.online) CLOUD.meta = meta;   /* يظهر فورًا من غير انتظار السحابة */
 
-  toast(ok || !_fsdb ? '💾 تم حفظ بيانات الاختبار' : '⚠️ اتحفظ على الجهاز ده بس — السحابة مش متاحة');
+  toast('💾 تم حفظ بيانات الاختبار');
   renderHome();
   renderAdmin(false);
+
+  const ok = await cloudSaveMeta(meta);
+  if (!ok && _fsdb) toast('⚠️ اتحفظ على الجهاز ده بس — السحابة مش متاحة');
 }
 
 /* حذف نتيجة */
@@ -4488,6 +4498,26 @@ async function changePass() {
 
 /* ── تشغيل الاتصال ── */
 cloudInit();
+
+/* ⚡ الوضع الخفيف التلقائي — للأجهزة الضعيفة بس (ضيفه في آخر كود الجافا) */
+(function () {
+  try {
+    var q = new URLSearchParams(location.search).get('lite');   /* ?lite=1 يجبره — ?lite=0 يلغيه */
+    var n = navigator, c = n.connection || {};
+    var weak = (n.hardwareConcurrency && n.hardwareConcurrency <= 4) ||
+               (n.deviceMemory && n.deviceMemory <= 4) ||
+               c.saveData || /2g/.test(c.effectiveType || '') ||
+               (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+    if (q === '0' || (!weak && q !== '1')) return;
+
+    var st = document.createElement('style');
+    st.textContent =
+      '*,*::before,*::after{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}' +
+      '.orb{animation:none!important;filter:none!important}';
+    document.head.appendChild(st);
+  } catch (e) {}
+})();
+
 
 
 
